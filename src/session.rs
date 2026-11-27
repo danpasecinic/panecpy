@@ -20,7 +20,8 @@ const ESCAPE_WAIT: Duration = Duration::from_millis(50);
 const HELP: &str = "esc back · ^E home · ^R recents · ^Q quit";
 
 fn watch_signals(slot: Arc<Slot>, shared: Arc<Shared>) -> Result<signal_hook::iterator::Handle> {
-    let mut signals = Signals::new([SIGWINCH, SIGHUP, SIGTERM, SIGINT]).map_err(Error::context("could not watch signals"))?;
+    let mut signals =
+        Signals::new([SIGWINCH, SIGHUP, SIGTERM, SIGINT]).map_err(Error::context("could not watch signals"))?;
     let handle = signals.handle();
     thread::Builder::new()
         .name("signals".into())
@@ -37,29 +38,38 @@ fn watch_signals(slot: Arc<Slot>, shared: Arc<Shared>) -> Result<signal_hook::it
     Ok(handle)
 }
 
-fn forward_input(phone: &mut dyn Phone, shared: &Shared, on_screen: &OnScreen, cell: (u32, u32), pixel_mouse: bool) -> Result<()> {
-    let mut controller = Controller::new(pixel_mouse);
-    let outcome = loop {
-        if shared.stopped() {
-            break Ok(());
-        }
+fn pump_input(
+    phone: &mut dyn Phone,
+    controller: &mut Controller,
+    shared: &Shared,
+    on_screen: &OnScreen,
+    cell: (u32, u32),
+) -> Result<()> {
+    while !shared.stopped() {
         let wait = if controller.waiting_for_more() { ESCAPE_WAIT } else { IDLE_WAIT };
-        let bytes = match terminal::read_input(wait) {
-            Ok(bytes) => bytes,
-            Err(error) => break Err(Error::new(format!("terminal input failed: {error}"))),
-        };
+        let bytes = terminal::read_input(wait).map_err(Error::context("terminal input failed"))?;
         if bytes.is_empty() && !controller.waiting_for_more() {
             continue;
         }
         let placement = *lock(on_screen);
         let input = controller.feed(&bytes, &terminal::pane(cell), placement.as_ref());
-        if let Err(error) = phone.send(&input.actions) {
-            break Err(error);
-        }
+        phone.send(&input.actions)?;
         if input.quit {
-            break Ok(());
+            return Ok(());
         }
-    };
+    }
+    Ok(())
+}
+
+fn forward_input(
+    phone: &mut dyn Phone,
+    shared: &Shared,
+    on_screen: &OnScreen,
+    cell: (u32, u32),
+    pixel_mouse: bool,
+) -> Result<()> {
+    let mut controller = Controller::new(pixel_mouse);
+    let outcome = pump_input(phone, &mut controller, shared, on_screen, cell);
     if let Some(lift) = controller.release() {
         let _ = phone.send(&[lift]);
     }
@@ -77,8 +87,15 @@ pub fn run(options: &Options) -> Result<Option<String>> {
     let signals = watch_signals(Arc::clone(&slot), Arc::clone(&shared))?;
     let mut phone = android::connect(options.serial.as_deref(), &settings, Arc::clone(&slot), Arc::clone(&shared))?;
     let status = format!("{} · {HELP}", phone.label());
-    let renderer = render::spawn(Arc::clone(&slot), Arc::clone(&shared), Arc::clone(&on_screen), capabilities.cell, status, options.partial)
-        .map_err(Error::context("could not start the renderer"))?;
+    let renderer = render::spawn(
+        Arc::clone(&slot),
+        Arc::clone(&shared),
+        Arc::clone(&on_screen),
+        capabilities.cell,
+        status,
+        options.partial,
+    )
+    .map_err(Error::context("could not start the renderer"))?;
     let outcome = forward_input(phone.as_mut(), &shared, &on_screen, capabilities.cell, capabilities.pixel_mouse);
     shared.stop();
     slot.close();

@@ -3,6 +3,10 @@ use std::ffi::OsString;
 use lexopt::prelude::*;
 
 const DEFAULT_MAX_SIZE: u32 = 1920;
+const DEFAULT_FPS: u32 = 60;
+const DEFAULT_BIT_RATE: u32 = 8_000_000;
+
+const VERSION: &str = concat!("panecpy ", env!("CARGO_PKG_VERSION"));
 
 pub const USAGE: &str = "\
 Usage: panecpy [options]
@@ -46,7 +50,13 @@ fn number(parser: &mut lexopt::Parser, low: u32, high: u32) -> Result<u32, lexop
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt::Error> {
     let mut parser = lexopt::Parser::from_args(args);
-    let mut options = Options { serial: None, max_size: DEFAULT_MAX_SIZE, fps: 60, bit_rate: 8_000_000, partial: true };
+    let mut options = Options {
+        serial: None,
+        max_size: DEFAULT_MAX_SIZE,
+        fps: DEFAULT_FPS,
+        bit_rate: DEFAULT_BIT_RATE,
+        partial: true,
+    };
     while let Some(argument) = parser.next()? {
         match argument {
             Short('s') | Long("serial") => options.serial = Some(parser.value()?.string()?),
@@ -55,7 +65,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt
             Long("bit-rate") => options.bit_rate = number(&mut parser, 100_000, 200_000_000)?,
             Long("no-partial") => options.partial = false,
             Short('h') | Long("help") => return Ok(Command::Exit(USAGE.into())),
-            Short('V') | Long("version") => return Ok(Command::Exit(format!("panecpy {}", env!("CARGO_PKG_VERSION")))),
+            Short('V') | Long("version") => return Ok(Command::Exit(VERSION.into())),
             _ => return Err(argument.unexpected()),
         }
     }
@@ -80,10 +90,15 @@ mod tests {
 
     #[test]
     fn all_options() {
-        let Command::Run(options) = run(&["-s", "ABC", "--max-size", "1600", "--fps", "30", "--bit-rate", "4000000", "--no-partial"]).unwrap() else {
+        let Command::Run(options) =
+            run(&["-s", "ABC", "--max-size", "1600", "--fps", "30", "--bit-rate", "4000000", "--no-partial"]).unwrap()
+        else {
             panic!("expected run");
         };
-        assert_eq!(options, Options { serial: Some("ABC".into()), max_size: 1600, fps: 30, bit_rate: 4_000_000, partial: false });
+        assert_eq!(
+            options,
+            Options { serial: Some("ABC".into()), max_size: 1600, fps: 30, bit_rate: 4_000_000, partial: false }
+        );
     }
 
     #[test]

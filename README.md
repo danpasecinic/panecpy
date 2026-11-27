@@ -102,10 +102,12 @@ rex.bind("cmd+shift+p", "phone_toggle")
 2. Reads the framed H.264 stream. Session packets carry the video size and arrive
    again whenever the phone rotates.
 3. Decodes each packet with OpenH264 into RGB.
-4. Compares the frame with the one on screen. Small changes are sent as a kitty
+4. Resamples the frame (Lanczos) to the exact pixel size of the pane, so the
+   terminal draws it 1:1 instead of stretching it.
+5. Compares the frame with the one on screen. Small changes are sent as a kitty
    frame edit of just the changed rectangle; larger ones replace the whole image.
    Data is zlib-compressed RGB.
-5. Reads SGR mouse reports (pixel-precise where the terminal supports mode 1016)
+6. Reads SGR mouse reports (pixel-precise where the terminal supports mode 1016)
    and keys, maps them onto the video and sends scrcpy control messages.
 
 Closing the pane or pressing Ctrl+Q stops the server and removes the adb forward.
