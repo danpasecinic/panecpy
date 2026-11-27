@@ -38,13 +38,7 @@ pub struct Size {
 }
 
 fn position(point: Point, size: Size) -> Vec<u8> {
-    [
-        &point.x.to_be_bytes()[..],
-        &point.y.to_be_bytes(),
-        &size.width.to_be_bytes(),
-        &size.height.to_be_bytes(),
-    ]
-    .concat()
+    [&point.x.to_be_bytes()[..], &point.y.to_be_bytes(), &size.width.to_be_bytes(), &size.height.to_be_bytes()].concat()
 }
 
 fn touch(action: u8, point: Point, size: Size) -> Vec<u8> {
@@ -76,13 +70,7 @@ fn scroll(point: Point, size: Size, vertical: f32) -> Vec<u8> {
 }
 
 fn keycode(action: u8, code: i32) -> Vec<u8> {
-    [
-        &[TYPE_INJECT_KEYCODE, action][..],
-        &code.to_be_bytes(),
-        &0i32.to_be_bytes(),
-        &0i32.to_be_bytes(),
-    ]
-    .concat()
+    [&[TYPE_INJECT_KEYCODE, action][..], &code.to_be_bytes(), &0i32.to_be_bytes(), &0i32.to_be_bytes()].concat()
 }
 
 fn key_press(code: i32) -> Vec<u8> {
@@ -107,14 +95,7 @@ fn utf8_chunks(value: &str) -> Vec<&str> {
 fn text(value: &str) -> Vec<u8> {
     utf8_chunks(value)
         .into_iter()
-        .flat_map(|chunk| {
-            [
-                &[TYPE_INJECT_TEXT][..],
-                &(chunk.len() as u32).to_be_bytes(),
-                chunk.as_bytes(),
-            ]
-            .concat()
-        })
+        .flat_map(|chunk| [&[TYPE_INJECT_TEXT][..], &(chunk.len() as u32).to_be_bytes(), chunk.as_bytes()].concat())
         .collect()
 }
 
@@ -133,25 +114,31 @@ fn android_keycode(button: Button) -> i32 {
     }
 }
 
+fn touch_action(phase: Phase) -> u8 {
+    match phase {
+        Phase::Down => ACTION_DOWN,
+        Phase::Move => ACTION_MOVE,
+        Phase::Up => ACTION_UP,
+    }
+}
+
 fn point(position: Position, size: Size) -> Point {
     let (x, y) = to_pixels(position, (u32::from(size.width), u32::from(size.height)));
     Point { x, y }
 }
 
+fn back_or_screen_on() -> Vec<u8> {
+    vec![TYPE_BACK_OR_SCREEN_ON, ACTION_DOWN, TYPE_BACK_OR_SCREEN_ON, ACTION_UP]
+}
+
 pub fn encode(action: &Action, size: Size) -> Vec<u8> {
     match action {
-        Action::Touch(Phase::Down, position) => touch(ACTION_DOWN, point(*position, size), size),
-        Action::Touch(Phase::Move, position) => touch(ACTION_MOVE, point(*position, size), size),
-        Action::Touch(Phase::Up, position) => touch(ACTION_UP, point(*position, size), size),
+        Action::Touch(phase, position) => touch(touch_action(*phase), point(*position, size), size),
         Action::Scroll(position, amount) => scroll(point(*position, size), size, *amount),
         Action::Press(button) => key_press(android_keycode(*button)),
         Action::Text(value) => text(value),
         Action::Back => back_or_screen_on(),
     }
-}
-
-fn back_or_screen_on() -> Vec<u8> {
-    vec![TYPE_BACK_OR_SCREEN_ON, ACTION_DOWN, TYPE_BACK_OR_SCREEN_ON, ACTION_UP]
 }
 
 #[cfg(test)]
@@ -166,6 +153,14 @@ mod tests {
 
     fn be_u16(bytes: &[u8]) -> u16 {
         u16::from_be_bytes(bytes.try_into().unwrap())
+    }
+
+    fn be_i16(bytes: &[u8]) -> i16 {
+        i16::from_be_bytes(bytes.try_into().unwrap())
+    }
+
+    fn be_u32(bytes: &[u8]) -> usize {
+        u32::from_be_bytes(bytes.try_into().unwrap()) as usize
     }
 
     #[test]
@@ -191,14 +186,14 @@ mod tests {
         let message = scroll(Point { x: 5, y: 6 }, SIZE, -1.0);
         assert_eq!(message.len(), 21);
         assert_eq!(message[0], 3);
-        assert_eq!(i16::from_be_bytes(message[13..15].try_into().unwrap()), 0);
-        assert_eq!(i16::from_be_bytes(message[15..17].try_into().unwrap()), -2048);
+        assert_eq!(be_i16(&message[13..15]), 0);
+        assert_eq!(be_i16(&message[15..17]), -2048);
     }
 
     #[test]
     fn scroll_is_clamped_to_protocol_range() {
         let message = scroll(Point { x: 0, y: 0 }, SIZE, 40.0);
-        assert_eq!(i16::from_be_bytes(message[15..17].try_into().unwrap()), 0x7FFF);
+        assert_eq!(be_i16(&message[15..17]), 0x7FFF);
     }
 
     #[test]
@@ -214,7 +209,7 @@ mod tests {
     fn text_is_length_prefixed_utf8() {
         let message = text("hé");
         assert_eq!(message[0], 1);
-        assert_eq!(u32::from_be_bytes(message[1..5].try_into().unwrap()), 3);
+        assert_eq!(be_u32(&message[1..5]), 3);
         assert_eq!(&message[5..], "hé".as_bytes());
     }
 
@@ -224,9 +219,9 @@ mod tests {
         let mut lengths = Vec::new();
         let mut offset = 0;
         while offset < message.len() {
-            let size = u32::from_be_bytes(message[offset + 1..offset + 5].try_into().unwrap()) as usize;
-            lengths.push(size);
-            offset += 5 + size;
+            let length = be_u32(&message[offset + 1..offset + 5]);
+            lengths.push(length);
+            offset += 5 + length;
         }
         assert_eq!(lengths, vec![300, 300, 50]);
     }
@@ -234,14 +229,17 @@ mod tests {
     #[test]
     fn split_never_breaks_a_multibyte_character() {
         let message = text(&"é".repeat(200));
-        let size = u32::from_be_bytes(message[1..5].try_into().unwrap()) as usize;
-        assert!(std::str::from_utf8(&message[5..5 + size]).is_ok());
+        let length = be_u32(&message[1..5]);
+        assert!(std::str::from_utf8(&message[5..5 + length]).is_ok());
     }
 
     #[test]
     fn actions_encode_to_matching_messages() {
         let centre = Position { x: 0.5, y: 0.5 };
-        assert_eq!(encode(&Action::Touch(Phase::Move, centre), SIZE), touch(ACTION_MOVE, Point { x: 270, y: 606 }, SIZE));
+        assert_eq!(
+            encode(&Action::Touch(Phase::Move, centre), SIZE),
+            touch(ACTION_MOVE, Point { x: 270, y: 606 }, SIZE)
+        );
         assert_eq!(encode(&Action::Press(Button::Recents), SIZE), key_press(KEYCODE_APP_SWITCH));
         assert_eq!(encode(&Action::Back, SIZE), back_or_screen_on());
         assert_eq!(encode(&Action::Text("x".into()), SIZE), text("x"));

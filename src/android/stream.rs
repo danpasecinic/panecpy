@@ -24,9 +24,11 @@ pub fn parse_codec(data: [u8; 4]) -> Result<u32> {
 
 pub fn parse_header(data: [u8; HEADER_SIZE]) -> Result<Header> {
     let word = |index: usize| u32::from_be_bytes(data[index..index + 4].try_into().unwrap());
-    if word(0) & SESSION_FLAG != 0 {
+    let flags = word(0);
+    if flags & SESSION_FLAG != 0 {
         let (width, height) = (word(4), word(8));
-        if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+        let valid = |dimension: u32| (1..=MAX_DIMENSION).contains(&dimension);
+        if !valid(width) || !valid(height) {
             return Err(Error::new(format!("invalid video size {width}x{height}")));
         }
         return Ok(Header::Session { width, height });
@@ -35,7 +37,7 @@ pub fn parse_header(data: [u8; HEADER_SIZE]) -> Result<Header> {
     if size > MAX_PACKET_SIZE {
         return Err(Error::new(format!("video packet too large: {size} bytes")));
     }
-    Ok(Header::Media { size: size as usize, config: word(0) & CONFIG_FLAG != 0 })
+    Ok(Header::Media { size: size as usize, config: flags & CONFIG_FLAG != 0 })
 }
 
 #[cfg(test)]
@@ -68,14 +70,8 @@ mod tests {
 
     #[test]
     fn session_packet_carries_video_size() {
-        assert_eq!(
-            parse_header(session(0x8000_0000, 1080, 2424)),
-            Ok(Header::Session { width: 1080, height: 2424 })
-        );
-        assert_eq!(
-            parse_header(session(0x8000_0001, 2424, 1080)),
-            Ok(Header::Session { width: 2424, height: 1080 })
-        );
+        assert_eq!(parse_header(session(0x8000_0000, 1080, 2424)), Ok(Header::Session { width: 1080, height: 2424 }));
+        assert_eq!(parse_header(session(0x8000_0001, 2424, 1080)), Ok(Header::Session { width: 2424, height: 1080 }));
     }
 
     #[test]

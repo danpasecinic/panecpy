@@ -1,19 +1,21 @@
+use std::collections::VecDeque;
 use std::env;
 use std::io::Read;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::sync::lock;
 
 const DEVICE_JAR: &str = "/data/local/tmp/panecpy-server.jar";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STDERR_TAIL: usize = 4096;
+const PACKAGE_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 pub struct Settings {
     pub max_size: u32,
@@ -41,7 +43,16 @@ pub struct Connection {
 }
 
 fn is_format(ch: char) -> bool {
-    matches!(ch, '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }
 
 fn is_safe(ch: char) -> bool {
@@ -66,10 +77,15 @@ fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
+fn package_dirs() -> [PathBuf; 2] {
+    PACKAGE_DIRS.map(PathBuf::from)
+}
+
 fn find_adb() -> Result<PathBuf> {
     let sdk = env::var_os("ANDROID_HOME").map(PathBuf::from).unwrap_or_else(|| home().join("Library/Android/sdk"));
-    let extra = [sdk.join("platform-tools"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
-    search_path("adb", &extra).ok_or_else(|| Error::new("adb not found; install Android platform-tools or set ANDROID_HOME"))
+    let extra: Vec<PathBuf> = std::iter::once(sdk.join("platform-tools")).chain(package_dirs()).collect();
+    search_path("adb", &extra)
+        .ok_or_else(|| Error::new("adb not found; install Android platform-tools or set ANDROID_HOME"))
 }
 
 fn run(program: &Path, args: &[&str]) -> Result<String> {
@@ -79,8 +95,8 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
         .output()
         .map_err(Error::context(&format!("could not run {}", program.display())))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(format!("{} {} failed: {}", program.display(), args.join(" "), printable(stderr.trim()))));
+        let stderr = printable(String::from_utf8_lossy(&output.stderr).trim());
+        return Err(Error::new(format!("{} {} failed: {stderr}", program.display(), args.join(" "))));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -152,25 +168,27 @@ impl Device {
                 return Err(Error::new(format!("could not start the scrcpy server: {error}")));
             }
         };
-        let stderr = ServerLog(Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL))));
+        let stderr = ServerLog::new();
         if let Some(pipe) = child.stderr.take() {
             drain_into(pipe, stderr.clone());
         }
         let mut server = Server { child, port, adb: self.adb.clone(), serial: self.serial.clone(), stderr };
         let video = open_video(&mut server)?;
-        let control = TcpStream::connect(("127.0.0.1", port)).map_err(Error::context("could not open the control socket"))?;
+        let control =
+            TcpStream::connect(("127.0.0.1", port)).map_err(Error::context("could not open the control socket"))?;
         Ok(Connection { video, control, server })
     }
 }
 
 fn random_scid() -> u32 {
-    let seed = Instant::now().elapsed().as_nanos() as u64 ^ u64::from(std::process::id()) << 16;
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-    ((seed ^ u64::from(nanos)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as u32 & 0x7FFF_FFFF
+    let seed = (Instant::now().elapsed().as_nanos() as u64) ^ (u64::from(std::process::id()) << 16);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+    let mixed = (seed ^ u64::from(nanos)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+    (mixed as u32) & 0x7FFF_FFFF
 }
 
 fn scrcpy_server() -> Result<(PathBuf, String)> {
-    let scrcpy = search_path("scrcpy", &[PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+    let scrcpy = search_path("scrcpy", &package_dirs())
         .ok_or_else(|| Error::new("scrcpy not found; panecpy uses its server (brew install scrcpy)"))?;
     let version = run(&scrcpy, &["--version"])?
         .split_whitespace()
@@ -226,9 +244,13 @@ fn drain_into(mut pipe: impl Read + Send + 'static, log: ServerLog) {
 pub struct ServerLog(Arc<Mutex<VecDeque<u8>>>);
 
 impl ServerLog {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL))))
+    }
+
     pub fn tail(&self) -> String {
-        let tail = lock(&self.0);
-        printable(String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim())
+        let bytes: Vec<u8> = lock(&self.0).iter().copied().collect();
+        printable(String::from_utf8_lossy(&bytes).trim())
     }
 }
 
@@ -236,18 +258,18 @@ fn open_video(server: &mut Server) -> Result<TcpStream> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(POLL_INTERVAL);
             return Err(Error::new(format!("scrcpy server exited ({status}): {}", server.stderr.tail())));
         }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", server.port)) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut dummy = [0u8; 1];
-            if matches!(stream.read(&mut dummy), Ok(1)) {
+            let mut dummy_byte = [0u8; 1];
+            if matches!(stream.read(&mut dummy_byte), Ok(1)) {
                 let _ = stream.set_read_timeout(None);
                 return Ok(stream);
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(POLL_INTERVAL);
     }
     Err(Error::new("timed out waiting for the scrcpy server"))
 }
@@ -321,8 +343,17 @@ mod tests {
     #[test]
     fn server_command_matches_scrcpy_protocol_options() {
         let command = server_command("5.0.1", 0x1234, &Settings { max_size: 1600, max_fps: 60, bit_rate: 8_000_000 });
-        assert!(command.starts_with(&format!("CLASSPATH={DEVICE_JAR} app_process / com.genymobile.scrcpy.Server 5.0.1 ")));
-        for option in ["scid=00001234", "tunnel_forward=true", "audio=false", "max_size=1600", "max_fps=60", "send_device_meta=false"] {
+        assert!(
+            command.starts_with(&format!("CLASSPATH={DEVICE_JAR} app_process / com.genymobile.scrcpy.Server 5.0.1 "))
+        );
+        for option in [
+            "scid=00001234",
+            "tunnel_forward=true",
+            "audio=false",
+            "max_size=1600",
+            "max_fps=60",
+            "send_device_meta=false",
+        ] {
             assert!(command.split(' ').any(|part| part == option), "missing {option}");
         }
     }
