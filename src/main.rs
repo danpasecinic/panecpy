@@ -11,6 +11,7 @@ mod phone;
 mod render;
 mod scale;
 mod session;
+mod sync;
 mod terminal;
 
 use std::process::ExitCode;

@@ -12,6 +12,7 @@ use crate::frame::{Shared, Slot};
 use crate::options::Options;
 use crate::phone::Phone;
 use crate::render::{self, OnScreen};
+use crate::sync::lock;
 use crate::terminal::{self, RawMode};
 
 const IDLE_WAIT: Duration = Duration::from_millis(250);
@@ -50,7 +51,7 @@ fn forward_input(phone: &mut dyn Phone, shared: &Shared, on_screen: &OnScreen, c
         if bytes.is_empty() && !controller.waiting_for_more() {
             continue;
         }
-        let placement = *on_screen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let placement = *lock(on_screen);
         let input = controller.feed(&bytes, &terminal::pane(cell), placement.as_ref());
         if let Err(error) = phone.send(&input.actions) {
             break Err(error);

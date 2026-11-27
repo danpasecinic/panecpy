@@ -10,6 +10,7 @@ use crate::frame::{Frame, Shared, Slot};
 use crate::kitty::{self, Anchor, Rect};
 use crate::layout::{Pane, Placement, place};
 use crate::scale::Scaler;
+use crate::sync::lock;
 use crate::terminal;
 
 const IMAGE_IDS: (u32, u32) = (1, 2);
@@ -24,7 +25,7 @@ struct Shown {
     image_id: u32,
 }
 
-pub struct Renderer<W: Write> {
+struct Renderer<W: Write> {
     out: W,
     status: String,
     partial: bool,
@@ -48,11 +49,11 @@ fn small_enough(rect: Rect, placement: Placement) -> bool {
 }
 
 impl<W: Write> Renderer<W> {
-    pub fn new(out: W, status: String, partial: bool) -> Self {
+    fn new(out: W, status: String, partial: bool) -> Self {
         Self { out, status, partial, scaler: Scaler::default(), shown: None }
     }
 
-    pub fn draw(&mut self, frame: &Arc<Frame>, pane: Pane) -> io::Result<Placement> {
+    fn draw(&mut self, frame: &Arc<Frame>, pane: Pane) -> io::Result<Placement> {
         let placement = place((frame.width, frame.height), pane);
         let unchanged_canvas = self.shown.as_ref().is_some_and(|shown| shown.pane == pane && shown.placement == placement);
         if unchanged_canvas && self.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(&shown.source, frame)) {
@@ -120,7 +121,7 @@ pub fn spawn(slot: Arc<Slot>, shared: Arc<Shared>, on_screen: OnScreen, cell: (u
         while let Some((version, frame)) = slot.wait(seen) {
             seen = version;
             match renderer.draw(&frame, terminal::pane(cell)) {
-                Ok(placement) => *on_screen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(placement),
+                Ok(placement) => *lock(&on_screen) = Some(placement),
                 Err(error) => {
                     shared.fail(format!("could not draw to the terminal: {error}"));
                     return;

@@ -1,20 +1,11 @@
-use std::fmt;
+use crate::error::{Error, Result};
 
-pub const CODEC_H264: u32 = 0x6832_3634;
+const CODEC_H264: u32 = 0x6832_3634;
 pub const HEADER_SIZE: usize = 12;
 const MAX_PACKET_SIZE: u32 = 16 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 8192;
 const SESSION_FLAG: u32 = 0x8000_0000;
 const CONFIG_FLAG: u32 = 0x4000_0000;
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct StreamError(pub String);
-
-impl fmt::Display for StreamError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Header {
@@ -22,27 +13,27 @@ pub enum Header {
     Media { size: usize, config: bool },
 }
 
-pub fn parse_codec(data: [u8; 4]) -> Result<u32, StreamError> {
+pub fn parse_codec(data: [u8; 4]) -> Result<u32> {
     match u32::from_be_bytes(data) {
-        0 => Err(StreamError("the device disabled the video stream".into())),
-        1 => Err(StreamError("the scrcpy server reported a configuration error".into())),
+        0 => Err(Error::new("the device disabled the video stream")),
+        1 => Err(Error::new("the scrcpy server reported a configuration error")),
         CODEC_H264 => Ok(CODEC_H264),
-        other => Err(StreamError(format!("unsupported video codec 0x{other:08x}"))),
+        other => Err(Error::new(format!("unsupported video codec 0x{other:08x}"))),
     }
 }
 
-pub fn parse_header(data: [u8; HEADER_SIZE]) -> Result<Header, StreamError> {
+pub fn parse_header(data: [u8; HEADER_SIZE]) -> Result<Header> {
     let word = |index: usize| u32::from_be_bytes(data[index..index + 4].try_into().unwrap());
     if word(0) & SESSION_FLAG != 0 {
         let (width, height) = (word(4), word(8));
         if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
-            return Err(StreamError(format!("invalid video size {width}x{height}")));
+            return Err(Error::new(format!("invalid video size {width}x{height}")));
         }
         return Ok(Header::Session { width, height });
     }
     let size = word(8);
     if size > MAX_PACKET_SIZE {
-        return Err(StreamError(format!("video packet too large: {size} bytes")));
+        return Err(Error::new(format!("video packet too large: {size} bytes")));
     }
     Ok(Header::Media { size: size as usize, config: word(0) & CONFIG_FLAG != 0 })
 }

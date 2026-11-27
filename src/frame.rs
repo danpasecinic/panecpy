@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use crate::sync::lock;
 
 pub struct Frame {
     pub width: u32,
@@ -22,7 +24,7 @@ pub struct Slot {
 
 impl Slot {
     fn update(&self, change: impl FnOnce(&mut SlotState)) {
-        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock(&self.state);
         change(&mut state);
         state.version += 1;
         self.changed.notify_all();
@@ -41,11 +43,10 @@ impl Slot {
     }
 
     pub fn wait(&self, seen: u64) -> Option<(u64, Arc<Frame>)> {
-        let guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = self
             .changed
-            .wait_while(guard, |state| !state.closed && (state.version == seen || state.frame.is_none()))
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .wait_while(lock(&self.state), |state| !state.closed && (state.version == seen || state.frame.is_none()))
+            .unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return None;
         }
@@ -64,7 +65,7 @@ impl Shared {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        *self.error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+        *lock(&self.error) = Some(message);
     }
 
     pub fn stop(&self) {
@@ -76,7 +77,7 @@ impl Shared {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        lock(&self.error).clone()
     }
 }
 

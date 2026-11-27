@@ -2,13 +2,14 @@ use std::env;
 use std::io::Read;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::collections::VecDeque;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::sync::lock;
 
 const DEVICE_JAR: &str = "/data/local/tmp/panecpy-server.jar";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,8 +22,8 @@ pub struct Settings {
 }
 
 pub struct Device {
-    pub adb: PathBuf,
-    pub serial: String,
+    adb: PathBuf,
+    serial: String,
 }
 
 struct Server {
@@ -30,7 +31,7 @@ struct Server {
     port: u16,
     adb: PathBuf,
     serial: String,
-    stderr: Arc<Mutex<VecDeque<u8>>>,
+    stderr: ServerLog,
 }
 
 pub struct Connection {
@@ -47,7 +48,7 @@ fn is_safe(ch: char) -> bool {
     !ch.is_control() && !is_format(ch)
 }
 
-pub fn printable(text: &str) -> String {
+fn printable(text: &str) -> String {
     text.chars().filter(|&ch| ch == '\n' || ch == '\t' || is_safe(ch)).collect()
 }
 
@@ -84,7 +85,7 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub fn ready_serials(listing: &str) -> Vec<String> {
+fn ready_serials(listing: &str) -> Vec<String> {
     listing
         .lines()
         .skip(1)
@@ -94,7 +95,7 @@ pub fn ready_serials(listing: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn choose_serial(ready: &[String], requested: Option<&str>) -> Result<String> {
+fn choose_serial(ready: &[String], requested: Option<&str>) -> Result<String> {
     match (requested, ready) {
         (Some(serial), _) if ready.iter().any(|candidate| candidate == serial) => Ok(serial.to_owned()),
         (Some(serial), _) => Err(Error::new(format!("device {serial} is not connected (ready: {})", list(ready)))),
@@ -151,9 +152,9 @@ impl Device {
                 return Err(Error::new(format!("could not start the scrcpy server: {error}")));
             }
         };
-        let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
+        let stderr = ServerLog(Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL))));
         if let Some(pipe) = child.stderr.take() {
-            drain_into(pipe, Arc::clone(&stderr));
+            drain_into(pipe, stderr.clone());
         }
         let mut server = Server { child, port, adb: self.adb.clone(), serial: self.serial.clone(), stderr };
         let video = open_video(&mut server)?;
@@ -186,7 +187,7 @@ fn scrcpy_server() -> Result<(PathBuf, String)> {
     Ok((jar, version))
 }
 
-pub fn server_command(version: &str, scid: u32, settings: &Settings) -> String {
+fn server_command(version: &str, scid: u32, settings: &Settings) -> String {
     let options = [
         format!("scid={scid:08x}"),
         "log_level=warn".into(),
@@ -206,14 +207,14 @@ pub fn server_command(version: &str, scid: u32, settings: &Settings) -> String {
     format!("CLASSPATH={DEVICE_JAR} app_process / com.genymobile.scrcpy.Server {version} {}", options.join(" "))
 }
 
-fn drain_into(mut pipe: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>) {
+fn drain_into(mut pipe: impl Read + Send + 'static, log: ServerLog) {
     thread::spawn(move || {
         let mut buffer = [0u8; 1024];
         while let Ok(read) = pipe.read(&mut buffer) {
             if read == 0 {
                 return;
             }
-            let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut tail = lock(&log.0);
             tail.extend(&buffer[..read]);
             let excess = tail.len().saturating_sub(STDERR_TAIL);
             tail.drain(..excess);
@@ -226,14 +227,8 @@ pub struct ServerLog(Arc<Mutex<VecDeque<u8>>>);
 
 impl ServerLog {
     pub fn tail(&self) -> String {
-        let tail = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tail = lock(&self.0);
         printable(String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim())
-    }
-}
-
-impl Server {
-    fn stderr_tail(&self) -> String {
-        ServerLog(Arc::clone(&self.stderr)).tail()
     }
 }
 
@@ -242,7 +237,7 @@ fn open_video(server: &mut Server) -> Result<TcpStream> {
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
             thread::sleep(Duration::from_millis(100));
-            return Err(Error::new(format!("scrcpy server exited ({status}): {}", server.stderr_tail())));
+            return Err(Error::new(format!("scrcpy server exited ({status}): {}", server.stderr.tail())));
         }
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", server.port)) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -273,7 +268,7 @@ impl Connection {
     }
 
     pub fn server_log(&self) -> ServerLog {
-        ServerLog(Arc::clone(&self.server.stderr))
+        self.server.stderr.clone()
     }
 }
 

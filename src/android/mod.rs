@@ -12,6 +12,7 @@ use crate::controller::Action;
 use crate::error::{Error, Result};
 use crate::frame::{Shared, Slot};
 use crate::phone::Phone;
+use crate::sync::lock;
 use control::Size;
 use decode::H264;
 use device::{Connection, Device, ServerLog};
@@ -35,19 +36,15 @@ fn read_exact<const N: usize>(stream: &mut TcpStream) -> Result<[u8; N]> {
     Ok(buffer)
 }
 
-fn stream_error(error: stream::StreamError) -> Error {
-    Error::new(error.0)
-}
-
 fn pump_video(mut video: TcpStream, slot: &Slot, size: &VideoSize) -> Result<()> {
-    parse_codec(read_exact::<4>(&mut video)?).map_err(stream_error)?;
+    parse_codec(read_exact::<4>(&mut video)?)?;
     let mut decoder = H264::new()?;
     let mut payload = Vec::new();
     loop {
-        match parse_header(read_exact::<HEADER_SIZE>(&mut video)?).map_err(stream_error)? {
+        match parse_header(read_exact::<HEADER_SIZE>(&mut video)?)? {
             Header::Session { width, height } => {
                 let clamp = |value: u32| value.min(u32::from(u16::MAX)) as u16;
-                *size.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Size { width: clamp(width), height: clamp(height) });
+                *lock(size) = Some(Size { width: clamp(width), height: clamp(height) });
                 decoder.reset()?;
             }
             Header::Media { size: length, config } => {
@@ -108,7 +105,7 @@ impl Phone for Android {
     }
 
     fn send(&mut self, actions: &[Action]) -> Result<()> {
-        let Some(size) = *self.video.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) else {
+        let Some(size) = *lock(&self.video) else {
             return Ok(());
         };
         let bytes: Vec<u8> = actions.iter().flat_map(|action| control::encode(action, size)).collect();

@@ -87,7 +87,7 @@ fn find_reply<'a>(data: &'a [u8], prefix: &[u8], terminator: u8) -> Option<&'a [
     Some(&data[start..start + length])
 }
 
-pub fn parse_probe(replies: &[u8]) -> Capabilities {
+fn parse_probe(replies: &[u8]) -> Capabilities {
     let cell = find_reply(replies, b"\x1b[6;", b't')
         .and_then(|body| std::str::from_utf8(body).ok())
         .and_then(|body| body.split_once(';'))
