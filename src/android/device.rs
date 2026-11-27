@@ -39,8 +39,16 @@ pub struct Connection {
     server: Server,
 }
 
+fn is_format(ch: char) -> bool {
+    matches!(ch, '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+fn is_safe(ch: char) -> bool {
+    !ch.is_control() && !is_format(ch)
+}
+
 pub fn printable(text: &str) -> String {
-    text.chars().filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control()).collect()
+    text.chars().filter(|&ch| ch == '\n' || ch == '\t' || is_safe(ch)).collect()
 }
 
 fn search_path(name: &str, extra: &[PathBuf]) -> Option<PathBuf> {
@@ -81,6 +89,7 @@ pub fn ready_serials(listing: &str) -> Vec<String> {
         .lines()
         .skip(1)
         .filter_map(|line| line.strip_suffix("\tdevice"))
+        .filter(|serial| !serial.is_empty() && serial.chars().all(is_safe))
         .map(str::to_owned)
         .collect()
 }
@@ -317,6 +326,17 @@ mod tests {
     #[test]
     fn device_text_loses_escape_sequences() {
         assert_eq!(printable("Pixel\x1b]0;owned\x07 10\n\u{9b}2J"), "Pixel]0;owned 10\n2J");
+    }
+
+    #[test]
+    fn device_text_loses_bidi_overrides() {
+        assert_eq!(printable("abc\u{202E}fed\u{200B}"), "abcfed");
+    }
+
+    #[test]
+    fn serials_with_control_or_bidi_characters_are_ignored() {
+        let listing = "List of devices attached\nGOOD1\tdevice\nBAD\x1b[2J\tdevice\nEVIL\u{202E}\tdevice\n";
+        assert_eq!(ready_serials(listing), serials(&["GOOD1"]));
     }
 
     #[test]
