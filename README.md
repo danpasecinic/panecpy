@@ -36,7 +36,7 @@ cargo install --git https://github.com/danpasecinic/panecpy
 
 ```sh
 panecpy                 # the only connected phone
-panecpy -s 56051FDC...  # pick one when several are connected
+panecpy -s R5CT1234ABC # pick one when several are connected
 panecpy --max-size 1080 # lower resolution, less data per frame
 ```
 
