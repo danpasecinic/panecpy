@@ -39,6 +39,10 @@ pub struct Connection {
     server: Server,
 }
 
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control()).collect()
+}
+
 fn search_path(name: &str, extra: &[PathBuf]) -> Option<PathBuf> {
     env::var_os("PATH")
         .map(|path| env::split_paths(&path).collect::<Vec<_>>())
@@ -67,7 +71,7 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
         .map_err(Error::context(&format!("could not run {}", program.display())))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(format!("{} {} failed: {}", program.display(), args.join(" "), stderr.trim())));
+        return Err(Error::new(format!("{} {} failed: {}", program.display(), args.join(" "), printable(stderr.trim()))));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -109,7 +113,7 @@ impl Device {
 
     pub fn model(&self) -> String {
         self.adb(&["shell", "getprop", "ro.product.model"])
-            .map(|model| model.trim().to_owned())
+            .map(|model| printable(model.trim()).replace(['\n', '\t'], " "))
             .ok()
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| self.serial.clone())
@@ -211,7 +215,7 @@ fn drain_into(mut pipe: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u8>
 impl Server {
     fn stderr_tail(&self) -> String {
         let tail = self.stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim().to_owned()
+        printable(String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim())
     }
 }
 
@@ -308,6 +312,11 @@ mod tests {
         for option in ["scid=00001234", "tunnel_forward=true", "audio=false", "max_size=1600", "max_fps=60", "send_device_meta=false"] {
             assert!(command.split(' ').any(|part| part == option), "missing {option}");
         }
+    }
+
+    #[test]
+    fn device_text_loses_escape_sequences() {
+        assert_eq!(printable("Pixel\x1b]0;owned\x07 10\n\u{9b}2J"), "Pixel]0;owned 10\n2J");
     }
 
     #[test]
