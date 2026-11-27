@@ -13,10 +13,16 @@ pub enum Event {
     Text(String),
 }
 
+type Parsed = (Vec<Event>, usize);
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const SGR_MOUSE_START: &[u8] = b"\x1b[<";
 const MAX_PENDING_SEQUENCE: usize = 64;
 const MAX_PASTE: usize = 64 * 1024;
+const MOUSE_MOTION_FLAG: i64 = 32;
+const MOUSE_WHEEL_FLAG: i64 = 64;
+const MOUSE_NO_BUTTON: i32 = 3;
 
 fn control_key(byte: u8) -> Option<&'static str> {
     match byte {
@@ -34,39 +40,43 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-fn sgr_mouse(buffer: &[u8], flush: bool) -> Option<Option<(Vec<Event>, usize)>> {
-    if !buffer.starts_with(b"\x1b[<") {
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn sgr_mouse(buffer: &[u8], flush: bool) -> Option<Option<Parsed>> {
+    if !buffer.starts_with(SGR_MOUSE_START) {
         return None;
     }
-    let end = buffer.iter().position(|&byte| byte == b'M' || byte == b'm');
-    let Some(end) = end else {
-        let plausible = buffer[3..].iter().all(|&byte| byte.is_ascii_digit() || byte == b';');
+    let body_start = SGR_MOUSE_START.len();
+    let Some(end) = buffer.iter().position(|&byte| byte == b'M' || byte == b'm') else {
+        let plausible = buffer[body_start..].iter().all(|&byte| byte.is_ascii_digit() || byte == b';');
         return match (plausible, flush) {
             (false, _) => None,
             (true, false) => Some(None),
             (true, true) => Some(Some((vec![], buffer.len()))),
         };
     };
-    let fields: Vec<i64> = std::str::from_utf8(&buffer[3..end])
+    let fields: Vec<i64> = std::str::from_utf8(&buffer[body_start..end])
         .ok()?
         .split(';')
         .map(|field| field.parse().ok())
         .collect::<Option<_>>()?;
     let [code, x, y] = fields[..] else { return None };
     let button = (code & 3) as i32;
-    let event = |kind, button| Event::Mouse { kind, button, x, y };
-    let events = if code & 64 != 0 {
+    let event = |kind, button| vec![Event::Mouse { kind, button, x, y }];
+    let events = if code & MOUSE_WHEEL_FLAG != 0 {
         match button {
-            0 => vec![event(MouseKind::Wheel, -1)],
-            1 => vec![event(MouseKind::Wheel, 1)],
+            0 => event(MouseKind::Wheel, -1),
+            1 => event(MouseKind::Wheel, 1),
             _ => vec![],
         }
-    } else if code & 32 != 0 {
-        if button == 3 { vec![] } else { vec![event(MouseKind::Drag, button)] }
+    } else if code & MOUSE_MOTION_FLAG != 0 {
+        if button == MOUSE_NO_BUTTON { vec![] } else { event(MouseKind::Drag, button) }
     } else if buffer[end] == b'M' {
-        vec![event(MouseKind::Press, button)]
+        event(MouseKind::Press, button)
     } else {
-        vec![event(MouseKind::Release, button)]
+        event(MouseKind::Release, button)
     };
     Some(Some((events, end + 1)))
 }
@@ -93,36 +103,41 @@ fn named_sequence(sequence: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn escape(buffer: &[u8], flush: bool) -> Option<(Vec<Event>, usize)> {
+fn paste(buffer: &[u8], flush: bool) -> Option<Parsed> {
+    let body = &buffer[PASTE_START.len()..];
+    match find(body, PASTE_END) {
+        Some(end) => Some((vec![Event::Text(lossy(&body[..end]))], PASTE_START.len() + end + PASTE_END.len())),
+        None if flush || body.len() > MAX_PASTE => {
+            let take = body.len().min(MAX_PASTE);
+            Some((vec![Event::Text(lossy(&body[..take]))], PASTE_START.len() + take))
+        }
+        None => None,
+    }
+}
+
+fn sequence(buffer: &[u8], flush: bool) -> Option<Parsed> {
+    let length = if buffer[1] == b'[' { csi_length(buffer) } else { (buffer.len() >= 3).then_some(3) };
+    match length {
+        Some(length) => {
+            let events = named_sequence(&buffer[..length]).map(Event::Key).into_iter().collect();
+            Some((events, length))
+        }
+        None if !flush && buffer.len() < MAX_PENDING_SEQUENCE => None,
+        None => Some((vec![], buffer.len())),
+    }
+}
+
+fn escape(buffer: &[u8], flush: bool) -> Option<Parsed> {
     if buffer.starts_with(PASTE_START) {
-        let body = &buffer[PASTE_START.len()..];
-        return match find(body, PASTE_END) {
-            Some(end) => Some((vec![Event::Text(String::from_utf8_lossy(&body[..end]).into_owned())], PASTE_START.len() + end + PASTE_END.len())),
-            None if flush || body.len() > MAX_PASTE => {
-                let take = body.len().min(MAX_PASTE);
-                Some((vec![Event::Text(String::from_utf8_lossy(&body[..take]).into_owned())], PASTE_START.len() + take))
-            }
-            None => None,
-        };
+        return paste(buffer, flush);
     }
-    if let Some(result) = sgr_mouse(buffer, flush) {
-        return result;
-    }
-    let length = match buffer.get(1) {
-        Some(b'[') => csi_length(buffer),
-        Some(b'O') => (buffer.len() >= 3).then_some(3),
-        _ => None,
-    };
-    if let Some(length) = length {
-        let events = named_sequence(&buffer[..length]).map(Event::Key).into_iter().collect();
-        return Some((events, length));
+    if let Some(mouse) = sgr_mouse(buffer, flush) {
+        return mouse;
     }
     match buffer.get(1) {
-        None if flush => Some((vec![Event::Key("back")], 1)),
-        None => None,
-        Some(b'[') | Some(b'O') if !flush && buffer.len() < MAX_PENDING_SEQUENCE => None,
-        Some(b'[') | Some(b'O') => Some((vec![], buffer.len())),
-        Some(_) => Some((vec![Event::Key("back")], 1)),
+        None if !flush => None,
+        Some(b'[' | b'O') => sequence(buffer, flush),
+        _ => Some((vec![Event::Key("back")], 1)),
     }
 }
 
@@ -132,20 +147,22 @@ fn text_run(buffer: &[u8], flush: bool) -> (String, usize) {
         Ok(text) => (text.to_owned(), end),
         Err(error) if error.error_len().is_none() && end == buffer.len() && !flush => {
             let valid = error.valid_up_to();
-            (String::from_utf8_lossy(&buffer[..valid]).into_owned(), valid)
+            (lossy(&buffer[..valid]), valid)
         }
-        Err(_) => (String::from_utf8_lossy(&buffer[..end]).into_owned(), end),
+        Err(_) => (lossy(&buffer[..end]), end),
     }
 }
 
 pub fn parse(buffer: &[u8], flush: bool) -> (Vec<Event>, usize) {
-    let mut events: Vec<Event> = Vec::new();
+    let mut events = Vec::new();
     let mut position = 0;
     while position < buffer.len() {
         let rest = &buffer[position..];
         let first = rest[0];
         if first == 0x1B {
-            let Some((parsed, consumed)) = escape(rest, flush) else { break };
+            let Some((parsed, consumed)) = escape(rest, flush) else {
+                break;
+            };
             events.extend(parsed);
             position += consumed;
         } else if let Some(name) = control_key(first) {
@@ -275,9 +292,6 @@ mod tests {
 
     #[test]
     fn bracketed_paste_is_text() {
-        assert_eq!(
-            all(b"\x1b[200~pasted\ntext\x1b[201~"),
-            vec![Event::Text("pasted\ntext".into())]
-        );
+        assert_eq!(all(b"\x1b[200~pasted\ntext\x1b[201~"), vec![Event::Text("pasted\ntext".into())]);
     }
 }

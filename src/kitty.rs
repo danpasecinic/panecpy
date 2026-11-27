@@ -11,7 +11,7 @@ pub struct Rect {
     pub height: u32,
 }
 
-fn commands(first: &str, payload: &[u8]) -> Vec<u8> {
+fn commands(first_control: &str, payload: &[u8]) -> Vec<u8> {
     let encoded = STANDARD.encode(payload);
     let bytes = encoded.as_bytes();
     let chunks: Vec<&[u8]> = if bytes.is_empty() { vec![&[]] } else { bytes.chunks(CHUNK).collect() };
@@ -21,7 +21,7 @@ fn commands(first: &str, payload: &[u8]) -> Vec<u8> {
         .enumerate()
         .flat_map(|(index, chunk)| {
             let more = u8::from(index < last);
-            let control = if index == 0 { format!("{first},m={more}") } else { format!("m={more}") };
+            let control = if index == 0 { format!("{first_control},m={more}") } else { format!("m={more}") };
             [b"\x1b_G", control.as_bytes(), b";", chunk, b"\x1b\\"].concat()
         })
         .collect()
@@ -34,18 +34,14 @@ pub struct Anchor {
 }
 
 pub fn transmit(anchor: &Anchor, size: (u32, u32), zlib_rgb: &[u8]) -> Vec<u8> {
-    let control = format!(
-        "a=T,f=24,o=z,t=d,s={},v={},i={},p=1,X={},C=1,q=2",
-        size.0, size.1, anchor.image_id, anchor.x_offset
-    );
+    let control =
+        format!("a=T,f=24,o=z,t=d,s={},v={},i={},p=1,X={},C=1,q=2", size.0, size.1, anchor.image_id, anchor.x_offset);
     [format!("\x1b[1;{}H", anchor.col + 1).into_bytes(), commands(&control, zlib_rgb)].concat()
 }
 
 pub fn patch(image_id: u32, rect: Rect, zlib_rgb: &[u8]) -> Vec<u8> {
-    let control = format!(
-        "a=f,f=24,o=z,t=d,i={image_id},r=1,x={},y={},s={},v={},q=2",
-        rect.x, rect.y, rect.width, rect.height
-    );
+    let control =
+        format!("a=f,f=24,o=z,t=d,i={image_id},r=1,x={},y={},s={},v={},q=2", rect.x, rect.y, rect.width, rect.height);
     commands(&control, zlib_rgb)
 }
 
@@ -57,16 +53,22 @@ pub fn delete(image_id: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn parts(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-        let text = String::from_utf8_lossy(data).into_owned();
+    fn parts(data: &[u8]) -> Vec<(String, String)> {
+        let text = String::from_utf8(data.to_vec()).unwrap();
         text.split("\x1b_G")
             .skip(1)
             .map(|part| {
                 let body = part.split("\x1b\\").next().unwrap();
                 let (control, payload) = body.split_once(';').unwrap();
-                (control.to_owned(), STANDARD.decode(payload).unwrap_or_default())
+                (control.to_owned(), payload.to_owned())
             })
             .collect()
+    }
+
+    fn assert_has_keys(control: &str, keys: &[&str]) {
+        for key in keys {
+            assert!(control.split(',').any(|part| part == *key), "missing {key} in {control}");
+        }
     }
 
     fn anchor() -> Anchor {
@@ -80,36 +82,26 @@ mod tests {
         let parsed = parts(&data);
         assert_eq!(parsed.len(), 1);
         let (control, payload) = &parsed[0];
-        for key in ["a=T", "f=24", "o=z", "s=100", "v=200", "i=3", "X=4", "C=1", "q=2", "m=0"] {
-            assert!(control.split(',').any(|part| part == key), "missing {key} in {control}");
-        }
-        assert_eq!(payload, b"zlib");
+        assert_has_keys(control, &["a=T", "f=24", "o=z", "s=100", "v=200", "i=3", "X=4", "C=1", "q=2", "m=0"]);
+        assert_eq!(STANDARD.decode(payload).unwrap(), b"zlib");
     }
 
     #[test]
     fn large_frame_is_chunked() {
         let payload: Vec<u8> = (0..20_000u32).map(|value| value as u8).collect();
-        let data = transmit(&anchor(), (1, 1), &payload);
-        let text = String::from_utf8(data).unwrap();
-        let controls: Vec<&str> = text.split("\x1b_G").skip(1).map(|part| part.split(';').next().unwrap()).collect();
-        assert!(controls.len() > 1);
-        assert!(controls[..controls.len() - 1].iter().all(|control| control.ends_with("m=1")));
-        assert_eq!(*controls.last().unwrap(), "m=0");
-        let joined: String = text
-            .split("\x1b_G")
-            .skip(1)
-            .map(|part| part.split(';').nth(1).unwrap().split("\x1b\\").next().unwrap())
-            .collect();
+        let parsed = parts(&transmit(&anchor(), (1, 1), &payload));
+        let (last, rest) = parsed.split_last().unwrap();
+        assert!(!rest.is_empty());
+        assert!(rest.iter().all(|(control, _)| control.ends_with("m=1")));
+        assert_eq!(last.0, "m=0");
+        let joined: String = parsed.iter().map(|(_, chunk)| chunk.as_str()).collect();
         assert_eq!(STANDARD.decode(joined).unwrap(), payload);
     }
 
     #[test]
     fn patch_edits_the_root_frame_rectangle() {
         let parsed = parts(&patch(2, Rect { x: 1, y: 2, width: 3, height: 4 }, b"z"));
-        let control = &parsed[0].0;
-        for key in ["a=f", "i=2", "r=1", "x=1", "y=2", "s=3", "v=4", "o=z", "f=24"] {
-            assert!(control.split(',').any(|part| part == key), "missing {key} in {control}");
-        }
+        assert_has_keys(&parsed[0].0, &["a=f", "i=2", "r=1", "x=1", "y=2", "s=3", "v=4", "o=z", "f=24"]);
     }
 
     #[test]

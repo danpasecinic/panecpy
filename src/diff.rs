@@ -13,20 +13,14 @@ fn pixel(frame: &[u8], stride: usize, x: usize, y: usize) -> &[u8] {
 
 pub fn dirty_rect(previous: &[u8], next: &[u8], width: u32, height: u32) -> Option<Rect> {
     let stride = width as usize * BYTES_PER_PIXEL;
-    let rows = height as usize;
+    let (columns, rows) = (width as usize, height as usize);
     let row_differs = |y: usize| row(previous, stride, y) != row(next, stride, y);
     let top = (0..rows).find(|&y| row_differs(y))?;
     let bottom = (top..rows).rev().find(|&y| row_differs(y))?;
     let column_differs = |x: usize| (top..=bottom).any(|y| pixel(previous, stride, x, y) != pixel(next, stride, x, y));
-    let columns = width as usize;
     let left = (0..columns).find(|&x| column_differs(x))?;
     let right = (left..columns).rev().find(|&x| column_differs(x))?;
-    Some(Rect {
-        x: left as u32,
-        y: top as u32,
-        width: (right - left + 1) as u32,
-        height: (bottom - top + 1) as u32,
-    })
+    Some(Rect { x: left as u32, y: top as u32, width: (right - left + 1) as u32, height: (bottom - top + 1) as u32 })
 }
 
 pub fn crop(frame: &[u8], width: u32, rect: Rect) -> Vec<u8> {
@@ -34,7 +28,10 @@ pub fn crop(frame: &[u8], width: u32, rect: Rect) -> Vec<u8> {
     let start_x = rect.x as usize * BYTES_PER_PIXEL;
     let span = rect.width as usize * BYTES_PER_PIXEL;
     (rect.y as usize..(rect.y + rect.height) as usize)
-        .flat_map(|y| frame[y * stride + start_x..y * stride + start_x + span].iter().copied())
+        .flat_map(|y| {
+            let start = y * stride + start_x;
+            frame[start..start + span].iter().copied()
+        })
         .collect()
 }
 

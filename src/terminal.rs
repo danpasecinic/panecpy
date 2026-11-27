@@ -23,7 +23,7 @@ pub fn write(bytes: &[u8]) -> io::Result<()> {
         let written = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
         if written < 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted || error.kind() == io::ErrorKind::WouldBlock {
+            if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                 poll(libc::STDOUT_FILENO, libc::POLLOUT, 100);
                 continue;
             }
@@ -94,7 +94,8 @@ fn parse_probe(replies: &[u8]) -> Capabilities {
         .and_then(|(height, width)| Some((width.parse().ok()?, height.parse().ok()?)))
         .filter(|&(width, height): &(u32, u32)| width > 0 && height > 0)
         .unwrap_or(DEFAULT_CELL);
-    let pixel_mouse = find_reply(replies, b"\x1b[?1016;", b'$').is_some_and(|state| matches!(state, b"1" | b"2" | b"3"));
+    let pixel_mouse =
+        find_reply(replies, b"\x1b[?1016;", b'$').is_some_and(|state| matches!(state, b"1" | b"2" | b"3"));
     Capabilities { cell, pixel_mouse }
 }
 
@@ -120,16 +121,19 @@ pub fn probe() -> io::Result<Capabilities> {
     Ok(capabilities)
 }
 
+fn cell_length(pixels: u16, cells: u32, fallback: u32) -> u32 {
+    if pixels > 0 { (u32::from(pixels) / cells).max(1) } else { fallback }
+}
+
 pub fn pane(fallback_cell: (u32, u32)) -> Pane {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
     let (cols, rows) = (u32::from(size.ws_col).max(1), u32::from(size.ws_row).max(1));
-    let cell = |pixels: u16, count: u32, fallback: u32| if pixels > 0 { (u32::from(pixels) / count).max(1) } else { fallback };
     Pane {
         cols,
         rows,
-        cell_width: cell(size.ws_xpixel, cols, fallback_cell.0),
-        cell_height: cell(size.ws_ypixel, rows, fallback_cell.1),
+        cell_width: cell_length(size.ws_xpixel, cols, fallback_cell.0),
+        cell_height: cell_length(size.ws_ypixel, rows, fallback_cell.1),
     }
 }
 

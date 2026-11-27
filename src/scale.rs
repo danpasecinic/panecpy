@@ -13,14 +13,19 @@ impl Scaler {
         if (frame.width, frame.height) == (width, height) {
             return frame.rgb.clone();
         }
-        ImageRef::new(frame.width, frame.height, &frame.rgb, PixelType::U8x3)
-            .ok()
-            .and_then(|source| {
-                let mut target = Image::new(width, height, PixelType::U8x3);
-                self.resizer.resize(&source, &mut target, &ResizeOptions::new()).ok().map(|()| target.into_vec())
-            })
-            .unwrap_or_else(|| vec![0; (width * height * 3) as usize])
+        let Ok(source) = ImageRef::new(frame.width, frame.height, &frame.rgb, PixelType::U8x3) else {
+            return black(width, height);
+        };
+        let mut target = Image::new(width, height, PixelType::U8x3);
+        match self.resizer.resize(&source, &mut target, &ResizeOptions::new()) {
+            Ok(()) => target.into_vec(),
+            Err(_) => black(width, height),
+        }
     }
+}
+
+fn black(width: u32, height: u32) -> Vec<u8> {
+    vec![0; (width * height * 3) as usize]
 }
 
 #[cfg(test)]

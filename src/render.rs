@@ -14,6 +14,7 @@ use crate::sync::lock;
 use crate::terminal;
 
 const IMAGE_IDS: (u32, u32) = (1, 2);
+const CLEAR_SCREEN: &[u8] = b"\x1b[2J";
 
 pub type OnScreen = Arc<Mutex<Option<Placement>>>;
 
@@ -55,19 +56,16 @@ impl<W: Write> Renderer<W> {
 
     fn draw(&mut self, frame: &Arc<Frame>, pane: Pane) -> io::Result<Placement> {
         let placement = place((frame.width, frame.height), pane);
-        let unchanged_canvas = self.shown.as_ref().is_some_and(|shown| shown.pane == pane && shown.placement == placement);
-        if unchanged_canvas && self.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(&shown.source, frame)) {
+        let same_canvas = self.shown.as_ref().filter(|shown| shown.pane == pane && shown.placement == placement);
+        if same_canvas.is_some_and(|shown| Arc::ptr_eq(&shown.source, frame)) {
             return Ok(placement);
         }
         let pixels = self.scaler.scale(frame, placement.width, placement.height);
-        let rect = match &self.shown {
-            Some(shown) if unchanged_canvas => dirty_rect(&shown.pixels, &pixels, placement.width, placement.height),
-            _ => Some(Rect { x: 0, y: 0, width: placement.width, height: placement.height }),
-        };
-        let current = self.shown.as_ref().map(|shown| shown.image_id);
-        let image_id = match (rect, current) {
-            (None, Some(id)) => id,
-            (Some(rect), Some(id)) if unchanged_canvas && self.partial && small_enough(rect, placement) => {
+        let changes = same_canvas
+            .map(|shown| (shown.image_id, dirty_rect(&shown.pixels, &pixels, placement.width, placement.height)));
+        let image_id = match changes {
+            Some((id, None)) => id,
+            Some((id, Some(rect))) if self.partial && small_enough(rect, placement) => {
                 self.patch(id, rect, placement.width, &pixels)?;
                 id
             }
@@ -83,11 +81,13 @@ impl<W: Write> Renderer<W> {
     }
 
     fn replace(&mut self, pixels: &[u8], pane: Pane, placement: Placement) -> io::Result<u32> {
-        let previous = self.shown.as_ref().map(|shown| (shown.image_id, shown.pane));
-        let image_id = if previous.map(|(id, _)| id) == Some(IMAGE_IDS.0) { IMAGE_IDS.1 } else { IMAGE_IDS.0 };
-        let clear: &[u8] = if previous.map(|(_, old)| old) == Some(pane) { b"" } else { b"\x1b[2J" };
-        let anchor = Anchor { image_id, col: placement.left / pane.cell_width, x_offset: placement.left % pane.cell_width };
-        let retire = previous.map(|(id, _)| kitty::delete(id)).unwrap_or_default();
+        let previous_id = self.shown.as_ref().map(|shown| shown.image_id);
+        let same_pane = self.shown.as_ref().is_some_and(|shown| shown.pane == pane);
+        let image_id = if previous_id == Some(IMAGE_IDS.0) { IMAGE_IDS.1 } else { IMAGE_IDS.0 };
+        let clear: &[u8] = if same_pane { b"" } else { CLEAR_SCREEN };
+        let anchor =
+            Anchor { image_id, col: placement.left / pane.cell_width, x_offset: placement.left % pane.cell_width };
+        let retire = previous_id.map(kitty::delete).unwrap_or_default();
         let bytes = [
             clear.to_vec(),
             kitty::transmit(&anchor, (placement.width, placement.height), &zlib(pixels)),
@@ -114,7 +114,14 @@ impl Write for Stdout {
     }
 }
 
-pub fn spawn(slot: Arc<Slot>, shared: Arc<Shared>, on_screen: OnScreen, cell: (u32, u32), status: String, partial: bool) -> io::Result<JoinHandle<()>> {
+pub fn spawn(
+    slot: Arc<Slot>,
+    shared: Arc<Shared>,
+    on_screen: OnScreen,
+    cell: (u32, u32),
+    status: String,
+    partial: bool,
+) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name("render".into()).spawn(move || {
         let mut renderer = Renderer::new(Stdout, status, partial);
         let mut seen = 0;

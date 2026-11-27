@@ -54,9 +54,13 @@ impl Placement {
     }
 }
 
+fn to_pixel(fraction: f32, length: u32) -> i32 {
+    let last = i64::from(length.max(1)) - 1;
+    ((fraction * length as f32) as i64).clamp(0, last) as i32
+}
+
 pub fn to_pixels(position: Position, size: (u32, u32)) -> (i32, i32) {
-    let axis = |value: f32, length: u32| ((value * length as f32) as i64).clamp(0, i64::from(length.max(1)) - 1) as i32;
-    (axis(position.x, size.0), axis(position.y, size.1))
+    (to_pixel(position.x, size.0), to_pixel(position.y, size.1))
 }
 
 #[cfg(test)]

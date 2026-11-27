@@ -99,8 +99,8 @@ impl Controller {
     fn translate(&mut self, event: &Event, pane: &Pane, placement: Option<&Placement>) -> Vec<Action> {
         match event {
             Event::Mouse { kind, button, x, y } => {
-                let (px, py) = if self.pixel_mouse { (x - 1, y - 1) } else { pane.pointer_pixel(*x, *y) };
-                let position = placement.and_then(|placement| placement.position(px, py));
+                let (pixel_x, pixel_y) = if self.pixel_mouse { (x - 1, y - 1) } else { pane.pointer_pixel(*x, *y) };
+                let position = placement.and_then(|placement| placement.position(pixel_x, pixel_y));
                 self.mouse(kind, *button, position)
             }
             Event::Text(value) => vec![Action::Text(value.clone())],
@@ -111,26 +111,24 @@ impl Controller {
 
     fn mouse(&mut self, kind: &MouseKind, code: i32, position: Option<Position>) -> Vec<Action> {
         match (kind, code) {
-            (MouseKind::Wheel, direction) => position.map(|p| Action::Scroll(p, -direction as f32)).into_iter().collect(),
+            (MouseKind::Wheel, direction) => {
+                position.map(|target| Action::Scroll(target, -direction as f32)).into_iter().collect()
+            }
             (MouseKind::Press, BUTTON_RIGHT) => vec![Action::Back],
             (MouseKind::Press, BUTTON_MIDDLE) => vec![Action::Press(Button::Home)],
             (_, code) if code != BUTTON_LEFT => vec![],
             (MouseKind::Press, _) => {
                 self.touching = position;
-                position.map(|p| Action::Touch(Phase::Down, p)).into_iter().collect()
+                position.map(|target| Action::Touch(Phase::Down, target)).into_iter().collect()
             }
-            (MouseKind::Drag, _) => match self.touching {
-                Some(last) => {
-                    let target = position.unwrap_or(last);
-                    self.touching = Some(target);
-                    vec![Action::Touch(Phase::Move, target)]
-                }
-                None => vec![],
-            },
-            (MouseKind::Release, _) => match self.touching.take() {
-                Some(last) => vec![Action::Touch(Phase::Up, position.unwrap_or(last))],
-                None => vec![],
-            },
+            (MouseKind::Drag, _) => {
+                self.touching = self.touching.map(|last| position.unwrap_or(last));
+                self.touching.map(|target| Action::Touch(Phase::Move, target)).into_iter().collect()
+            }
+            (MouseKind::Release, _) => {
+                let lifted = self.touching.take().map(|last| position.unwrap_or(last));
+                lifted.map(|target| Action::Touch(Phase::Up, target)).into_iter().collect()
+            }
         }
     }
 }
@@ -151,10 +149,14 @@ mod tests {
     }
 
     fn phases(input: &Input) -> Vec<Phase> {
-        input.actions.iter().filter_map(|action| match action {
-            Action::Touch(phase, _) => Some(*phase),
-            _ => None,
-        }).collect()
+        input
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Touch(phase, _) => Some(*phase),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -200,7 +202,8 @@ mod tests {
     #[test]
     fn wheel_right_and_middle_buttons() {
         let mut controller = Controller::new(false);
-        let input = feed(&mut controller, &[mouse(65, 20, 5, 'M'), mouse(2, 20, 5, 'M'), mouse(1, 20, 5, 'M')].concat());
+        let input =
+            feed(&mut controller, &[mouse(65, 20, 5, 'M'), mouse(2, 20, 5, 'M'), mouse(1, 20, 5, 'M')].concat());
         assert!(matches!(input.actions[0], Action::Scroll(_, amount) if amount < 0.0));
         assert_eq!(input.actions[1..], [Action::Back, Action::Press(Button::Home)]);
     }
