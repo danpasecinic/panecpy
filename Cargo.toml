@@ -1,0 +1,23 @@
+[package]
+name = "panecpy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Mirror and control an Android phone inside a terminal pane, using the scrcpy server and the kitty graphics protocol"
+license = "MIT"
+repository = "https://github.com/danpasecinic/panecpy"
+readme = "README.md"
+keywords = ["android", "scrcpy", "terminal", "kitty", "mirror"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+base64 = "0.23"
+flate2 = "1"
+lexopt = "0.3"
+libc = "0.2"
+openh264 = "0.9"
+signal-hook = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
