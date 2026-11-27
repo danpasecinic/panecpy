@@ -27,19 +27,18 @@ fn commands(first: &str, payload: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-pub struct Placement {
+pub struct Anchor {
     pub image_id: u32,
-    pub cols: u32,
-    pub rows: u32,
     pub col: u32,
+    pub x_offset: u32,
 }
 
-pub fn transmit(placement: &Placement, size: (u32, u32), zlib_rgb: &[u8]) -> Vec<u8> {
+pub fn transmit(anchor: &Anchor, size: (u32, u32), zlib_rgb: &[u8]) -> Vec<u8> {
     let control = format!(
-        "a=T,f=24,o=z,t=d,s={},v={},i={},p=1,c={},r={},C=1,q=2",
-        size.0, size.1, placement.image_id, placement.cols, placement.rows
+        "a=T,f=24,o=z,t=d,s={},v={},i={},p=1,X={},C=1,q=2",
+        size.0, size.1, anchor.image_id, anchor.x_offset
     );
-    [format!("\x1b[1;{}H", placement.col + 1).into_bytes(), commands(&control, zlib_rgb)].concat()
+    [format!("\x1b[1;{}H", anchor.col + 1).into_bytes(), commands(&control, zlib_rgb)].concat()
 }
 
 pub fn patch(image_id: u32, rect: Rect, zlib_rgb: &[u8]) -> Vec<u8> {
@@ -70,18 +69,18 @@ mod tests {
             .collect()
     }
 
-    fn placement() -> Placement {
-        Placement { image_id: 3, cols: 40, rows: 20, col: 5 }
+    fn anchor() -> Anchor {
+        Anchor { image_id: 3, col: 5, x_offset: 4 }
     }
 
     #[test]
-    fn small_frame_is_one_command_with_placement_box() {
-        let data = transmit(&placement(), (100, 200), b"zlib");
+    fn small_frame_is_one_command_at_native_size() {
+        let data = transmit(&anchor(), (100, 200), b"zlib");
         assert!(data.starts_with(b"\x1b[1;6H"));
         let parsed = parts(&data);
         assert_eq!(parsed.len(), 1);
         let (control, payload) = &parsed[0];
-        for key in ["a=T", "f=24", "o=z", "s=100", "v=200", "i=3", "c=40", "r=20", "C=1", "q=2", "m=0"] {
+        for key in ["a=T", "f=24", "o=z", "s=100", "v=200", "i=3", "X=4", "C=1", "q=2", "m=0"] {
             assert!(control.split(',').any(|part| part == key), "missing {key} in {control}");
         }
         assert_eq!(payload, b"zlib");
@@ -90,7 +89,7 @@ mod tests {
     #[test]
     fn large_frame_is_chunked() {
         let payload: Vec<u8> = (0..20_000u32).map(|value| value as u8).collect();
-        let data = transmit(&placement(), (1, 1), &payload);
+        let data = transmit(&anchor(), (1, 1), &payload);
         let text = String::from_utf8(data).unwrap();
         let controls: Vec<&str> = text.split("\x1b_G").skip(1).map(|part| part.split(';').next().unwrap()).collect();
         assert!(controls.len() > 1);

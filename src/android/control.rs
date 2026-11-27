@@ -1,5 +1,5 @@
-use crate::bindings::{Action, Button, Phase};
-use crate::layout::Point;
+use crate::controller::{Action, Button, Phase};
+use crate::layout::{Position, to_pixels};
 
 const TYPE_INJECT_KEYCODE: u8 = 0;
 const TYPE_INJECT_TEXT: u8 = 1;
@@ -24,6 +24,12 @@ const KEYCODE_ENTER: i32 = 66;
 const KEYCODE_DEL: i32 = 67;
 const KEYCODE_FORWARD_DEL: i32 = 112;
 const KEYCODE_APP_SWITCH: i32 = 187;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Point {
+    x: i32,
+    y: i32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -127,12 +133,17 @@ fn android_keycode(button: Button) -> i32 {
     }
 }
 
+fn point(position: Position, size: Size) -> Point {
+    let (x, y) = to_pixels(position, (u32::from(size.width), u32::from(size.height)));
+    Point { x, y }
+}
+
 pub fn encode(action: &Action, size: Size) -> Vec<u8> {
     match action {
-        Action::Touch(Phase::Down, point) => touch(ACTION_DOWN, *point, size),
-        Action::Touch(Phase::Move, point) => touch(ACTION_MOVE, *point, size),
-        Action::Touch(Phase::Up, point) => touch(ACTION_UP, *point, size),
-        Action::Scroll(point, amount) => scroll(*point, size, *amount),
+        Action::Touch(Phase::Down, position) => touch(ACTION_DOWN, point(*position, size), size),
+        Action::Touch(Phase::Move, position) => touch(ACTION_MOVE, point(*position, size), size),
+        Action::Touch(Phase::Up, position) => touch(ACTION_UP, point(*position, size), size),
+        Action::Scroll(position, amount) => scroll(point(*position, size), size, *amount),
         Action::Press(button) => key_press(android_keycode(*button)),
         Action::Text(value) => text(value),
         Action::Back => back_or_screen_on(),
@@ -229,8 +240,8 @@ mod tests {
 
     #[test]
     fn actions_encode_to_matching_messages() {
-        let point = Point { x: 3, y: 4 };
-        assert_eq!(encode(&Action::Touch(Phase::Move, point), SIZE), touch(ACTION_MOVE, point, SIZE));
+        let centre = Position { x: 0.5, y: 0.5 };
+        assert_eq!(encode(&Action::Touch(Phase::Move, centre), SIZE), touch(ACTION_MOVE, Point { x: 270, y: 606 }, SIZE));
         assert_eq!(encode(&Action::Press(Button::Recents), SIZE), key_press(KEYCODE_APP_SWITCH));
         assert_eq!(encode(&Action::Back, SIZE), back_or_screen_on());
         assert_eq!(encode(&Action::Text("x".into()), SIZE), text("x"));

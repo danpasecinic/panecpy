@@ -133,11 +133,6 @@ pub fn pane(fallback_cell: (u32, u32)) -> Pane {
     }
 }
 
-pub fn status_line(text: &str, row: u32, cols: u32) -> Vec<u8> {
-    let visible: String = text.chars().take(cols.saturating_sub(1) as usize).collect();
-    format!("\x1b[{row};1H\x1b[2K\x1b[2m{visible}\x1b[0m").into_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,13 +154,5 @@ mod tests {
     #[test]
     fn unsupported_pixel_mouse_is_not_enabled() {
         assert!(!parse_probe(b"\x1b[?1016;0$y").pixel_mouse);
-    }
-
-    #[test]
-    fn status_line_is_truncated_to_the_pane() {
-        let line = String::from_utf8(status_line("abcdef", 3, 4)).unwrap();
-        assert!(line.starts_with("\x1b[3;1H"));
-        assert!(line.contains("abc\x1b[0m"));
-        assert!(!line.contains("abcd"));
     }
 }

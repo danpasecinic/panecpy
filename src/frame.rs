@@ -57,7 +57,6 @@ impl Slot {
 pub struct Shared {
     stopped: AtomicBool,
     error: Mutex<Option<String>>,
-    video: Mutex<Option<(u32, u32)>>,
 }
 
 impl Shared {
@@ -78,14 +77,6 @@ impl Shared {
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
-    }
-
-    pub fn set_video(&self, size: (u32, u32)) {
-        *self.video.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(size);
-    }
-
-    pub fn video(&self) -> Option<(u32, u32)> {
-        *self.video.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

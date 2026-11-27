@@ -221,10 +221,19 @@ fn drain_into(mut pipe: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u8>
     });
 }
 
+#[derive(Clone)]
+pub struct ServerLog(Arc<Mutex<VecDeque<u8>>>);
+
+impl ServerLog {
+    pub fn tail(&self) -> String {
+        let tail = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        printable(String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim())
+    }
+}
+
 impl Server {
     fn stderr_tail(&self) -> String {
-        let tail = self.stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        printable(String::from_utf8_lossy(&tail.iter().copied().collect::<Vec<u8>>()).trim())
+        ServerLog(Arc::clone(&self.stderr)).tail()
     }
 }
 
@@ -263,8 +272,8 @@ impl Connection {
         let _ = self.control.shutdown(Shutdown::Both);
     }
 
-    pub fn server_log(&self) -> String {
-        self.server.stderr_tail()
+    pub fn server_log(&self) -> ServerLog {
+        ServerLog(Arc::clone(&self.server.stderr))
     }
 }
 

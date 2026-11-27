@@ -5,19 +5,17 @@ use std::time::Duration;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
-use crate::android::{Phone, Settings};
-use crate::bindings::{self, Action, Gesture, Phase};
+use crate::android::{self, Settings};
+use crate::controller::Controller;
 use crate::error::{Error, Result};
 use crate::frame::{Shared, Slot};
-use crate::input::{Event, parse};
-use crate::layout::fit;
 use crate::options::Options;
-use crate::render;
+use crate::phone::Phone;
+use crate::render::{self, OnScreen};
 use crate::terminal::{self, RawMode};
 
 const IDLE_WAIT: Duration = Duration::from_millis(250);
 const ESCAPE_WAIT: Duration = Duration::from_millis(50);
-const MAX_PENDING_INPUT: usize = 1 << 20;
 const HELP: &str = "esc back · ^E home · ^R recents · ^Q quit";
 
 fn watch_signals(slot: Arc<Slot>, shared: Arc<Shared>) -> Result<signal_hook::iterator::Handle> {
@@ -38,46 +36,31 @@ fn watch_signals(slot: Arc<Slot>, shared: Arc<Shared>) -> Result<signal_hook::it
     Ok(handle)
 }
 
-fn input_loop(phone: &mut Phone, shared: &Shared, cell: (u32, u32), pixel_mouse: bool) -> Result<()> {
-    let mut pending: Vec<u8> = Vec::new();
-    let mut gesture = Gesture::default();
+fn forward_input(phone: &mut dyn Phone, shared: &Shared, on_screen: &OnScreen, cell: (u32, u32), pixel_mouse: bool) -> Result<()> {
+    let mut controller = Controller::new(pixel_mouse);
     let outcome = loop {
         if shared.stopped() {
             break Ok(());
         }
-        let wait = if pending.is_empty() { IDLE_WAIT } else { ESCAPE_WAIT };
-        let data = match terminal::read_input(wait) {
-            Ok(data) => data,
+        let wait = if controller.waiting_for_more() { ESCAPE_WAIT } else { IDLE_WAIT };
+        let bytes = match terminal::read_input(wait) {
+            Ok(bytes) => bytes,
             Err(error) => break Err(Error::new(format!("terminal input failed: {error}"))),
         };
-        let flush = data.is_empty() && !pending.is_empty();
-        pending.extend(data);
-        let (events, consumed) = parse(&pending, flush);
-        pending.drain(..consumed);
-        if pending.len() > MAX_PENDING_INPUT {
-            pending.clear();
+        if bytes.is_empty() && !controller.waiting_for_more() {
+            continue;
         }
-        if events.contains(&Event::Key("quit")) {
+        let placement = *on_screen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let input = controller.feed(&bytes, &terminal::pane(cell), placement.as_ref());
+        if let Err(error) = phone.send(&input.actions) {
+            break Err(error);
+        }
+        if input.quit {
             break Ok(());
         }
-        let Some(video) = shared.video() else { continue };
-        let pane = terminal::pane(cell);
-        let layout = fit(video, pane);
-        let frame = bindings::Frame { layout: &layout, video, pane: &pane, pixel_mouse };
-        let mut actions: Vec<Action> = Vec::new();
-        for event in &events {
-            let (more, next) = bindings::translate(event, gesture, &frame);
-            actions.extend(more);
-            gesture = next;
-        }
-        if !actions.is_empty() {
-            if let Err(error) = phone.send(&actions, video) {
-                break Err(error);
-            }
-        }
     };
-    if let (true, Some(last), Some(video)) = (gesture.touching, gesture.last, shared.video()) {
-        let _ = phone.send(&[Action::Touch(Phase::Up, last)], video);
+    if let Some(lift) = controller.release() {
+        let _ = phone.send(&[lift]);
     }
     outcome
 }
@@ -85,28 +68,23 @@ fn input_loop(phone: &mut Phone, shared: &Shared, cell: (u32, u32), pixel_mouse:
 pub fn run(options: &Options) -> Result<Option<String>> {
     let raw = RawMode::enter().map_err(Error::context("panecpy needs an interactive terminal"))?;
     let capabilities = terminal::probe().map_err(Error::context("could not query the terminal"))?;
-    let pane = terminal::pane(capabilities.cell);
-    let settings = Settings {
-        max_size: options.max_size,
-        max_fps: options.fps,
-        bit_rate: options.bit_rate,
-    };
-    let _ = terminal::write(&terminal::status_line("connecting to the phone…", 1, pane.cols));
+    let settings = Settings { max_size: options.max_size, max_fps: options.fps, bit_rate: options.bit_rate };
+    let _ = terminal::write(b"\x1b[1;1H\x1b[2mconnecting to the phone\xe2\x80\xa6\x1b[0m");
     let slot = Arc::new(Slot::default());
     let shared = Arc::new(Shared::default());
+    let on_screen = OnScreen::default();
     let signals = watch_signals(Arc::clone(&slot), Arc::clone(&shared))?;
-    let mut phone = Phone::connect(options.serial.as_deref(), &settings, Arc::clone(&slot), Arc::clone(&shared))?;
+    let mut phone = android::connect(options.serial.as_deref(), &settings, Arc::clone(&slot), Arc::clone(&shared))?;
     let status = format!("{} · {HELP}", phone.label());
-    let renderer = render::spawn(Arc::clone(&slot), Arc::clone(&shared), capabilities.cell, status, options.partial)
+    let renderer = render::spawn(Arc::clone(&slot), Arc::clone(&shared), Arc::clone(&on_screen), capabilities.cell, status, options.partial)
         .map_err(Error::context("could not start the renderer"))?;
-    let outcome = input_loop(&mut phone, &shared, capabilities.cell, capabilities.pixel_mouse);
+    let outcome = forward_input(phone.as_mut(), &shared, &on_screen, capabilities.cell, capabilities.pixel_mouse);
     shared.stop();
     slot.close();
     let _ = renderer.join();
-    let server_log = phone.server_log();
     phone.close();
     drop(raw);
     signals.close();
     outcome?;
-    Ok(shared.error().map(|error| if server_log.is_empty() { error } else { format!("{error}\nserver: {server_log}") }))
+    Ok(shared.error())
 }

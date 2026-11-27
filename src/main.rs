@@ -1,5 +1,5 @@
 mod android;
-mod bindings;
+mod controller;
 mod diff;
 mod error;
 mod frame;
@@ -7,7 +7,9 @@ mod input;
 mod kitty;
 mod layout;
 mod options;
+mod phone;
 mod render;
+mod scale;
 mod session;
 mod terminal;
 

@@ -1,5 +1,5 @@
-use std::io::Write;
-use std::sync::Arc;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use flate2::Compression;
@@ -7,41 +7,29 @@ use flate2::write::ZlibEncoder;
 
 use crate::diff::{crop, dirty_rect};
 use crate::frame::{Frame, Shared, Slot};
-use crate::kitty::{self, Placement, Rect};
-use crate::layout::{Pane, fit};
+use crate::kitty::{self, Anchor, Rect};
+use crate::layout::{Pane, Placement, place};
+use crate::scale::Scaler;
 use crate::terminal;
 
 const IMAGE_IDS: (u32, u32) = (1, 2);
 
+pub type OnScreen = Arc<Mutex<Option<Placement>>>;
+
 struct Shown {
-    frame: Arc<Frame>,
+    source: Arc<Frame>,
+    pixels: Vec<u8>,
     pane: Pane,
+    placement: Placement,
     image_id: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Plan {
-    Skip,
-    Patch(Rect),
-    Full,
-}
-
-fn plan(shown: Option<&Shown>, frame: &Frame, pane: Pane, partial: bool) -> Plan {
-    let Some(shown) = shown else { return Plan::Full };
-    let same_canvas = shown.pane == pane && shown.frame.width == frame.width && shown.frame.height == frame.height;
-    if !same_canvas {
-        return Plan::Full;
-    }
-    if std::ptr::eq(shown.frame.as_ref(), frame) {
-        return Plan::Skip;
-    }
-    match dirty_rect(&shown.frame.rgb, &frame.rgb, frame.width, frame.height) {
-        None => Plan::Skip,
-        Some(rect) if partial && u64::from(rect.width) * u64::from(rect.height) * 2 <= u64::from(frame.width) * u64::from(frame.height) => {
-            Plan::Patch(rect)
-        }
-        Some(_) => Plan::Full,
-    }
+pub struct Renderer<W: Write> {
+    out: W,
+    status: String,
+    partial: bool,
+    scaler: Scaler,
+    shown: Option<Shown>,
 }
 
 fn zlib(data: &[u8]) -> Vec<u8> {
@@ -50,49 +38,94 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap_or_default()
 }
 
-fn full(frame: &Frame, pane: Pane, previous: Option<&Shown>, status: &str) -> (Vec<u8>, u32) {
-    let layout = fit((frame.width, frame.height), pane);
-    let image_id = if previous.map(|shown| shown.image_id) == Some(IMAGE_IDS.0) { IMAGE_IDS.1 } else { IMAGE_IDS.0 };
-    let clear: &[u8] = if previous.map(|shown| shown.pane) == Some(pane) { b"" } else { b"\x1b[2J" };
-    let placement = Placement { image_id, cols: layout.cols, rows: layout.rows, col: layout.col_offset };
-    let retire = previous.map(|shown| kitty::delete(shown.image_id)).unwrap_or_default();
-    let bytes = [
-        clear.to_vec(),
-        kitty::transmit(&placement, (frame.width, frame.height), &zlib(&frame.rgb)),
-        retire,
-        terminal::status_line(status, pane.rows, pane.cols),
-    ]
-    .concat();
-    (bytes, image_id)
+fn status_line(text: &str, pane: Pane) -> Vec<u8> {
+    let visible: String = text.chars().take(pane.cols.saturating_sub(1) as usize).collect();
+    format!("\x1b[{};1H\x1b[2K\x1b[2m{visible}\x1b[0m", pane.rows).into_bytes()
 }
 
-fn render(slot: &Slot, cell: (u32, u32), status: &str, partial: bool) -> std::io::Result<()> {
-    let mut seen = 0;
-    let mut shown: Option<Shown> = None;
-    while let Some((version, frame)) = slot.wait(seen) {
-        seen = version;
-        let pane = terminal::pane(cell);
-        match plan(shown.as_ref(), &frame, pane, partial) {
-            Plan::Skip => {}
-            Plan::Patch(rect) => {
-                let image_id = shown.as_ref().map_or(IMAGE_IDS.0, |current| current.image_id);
-                terminal::write(&kitty::patch(image_id, rect, &zlib(&crop(&frame.rgb, frame.width, rect))))?;
-                shown = Some(Shown { frame, pane, image_id });
-            }
-            Plan::Full => {
-                let (bytes, image_id) = full(&frame, pane, shown.as_ref(), status);
-                terminal::write(&bytes)?;
-                shown = Some(Shown { frame, pane, image_id });
-            }
-        }
+fn small_enough(rect: Rect, placement: Placement) -> bool {
+    u64::from(rect.width) * u64::from(rect.height) * 2 <= u64::from(placement.width) * u64::from(placement.height)
+}
+
+impl<W: Write> Renderer<W> {
+    pub fn new(out: W, status: String, partial: bool) -> Self {
+        Self { out, status, partial, scaler: Scaler::default(), shown: None }
     }
-    Ok(())
+
+    pub fn draw(&mut self, frame: &Arc<Frame>, pane: Pane) -> io::Result<Placement> {
+        let placement = place((frame.width, frame.height), pane);
+        let unchanged_canvas = self.shown.as_ref().is_some_and(|shown| shown.pane == pane && shown.placement == placement);
+        if unchanged_canvas && self.shown.as_ref().is_some_and(|shown| Arc::ptr_eq(&shown.source, frame)) {
+            return Ok(placement);
+        }
+        let pixels = self.scaler.scale(frame, placement.width, placement.height);
+        let rect = match &self.shown {
+            Some(shown) if unchanged_canvas => dirty_rect(&shown.pixels, &pixels, placement.width, placement.height),
+            _ => Some(Rect { x: 0, y: 0, width: placement.width, height: placement.height }),
+        };
+        let current = self.shown.as_ref().map(|shown| shown.image_id);
+        let image_id = match (rect, current) {
+            (None, Some(id)) => id,
+            (Some(rect), Some(id)) if unchanged_canvas && self.partial && small_enough(rect, placement) => {
+                self.patch(id, rect, placement.width, &pixels)?;
+                id
+            }
+            _ => self.replace(&pixels, pane, placement)?,
+        };
+        self.shown = Some(Shown { source: Arc::clone(frame), pixels, pane, placement, image_id });
+        Ok(placement)
+    }
+
+    fn patch(&mut self, image_id: u32, rect: Rect, width: u32, pixels: &[u8]) -> io::Result<()> {
+        self.out.write_all(&kitty::patch(image_id, rect, &zlib(&crop(pixels, width, rect))))?;
+        self.out.flush()
+    }
+
+    fn replace(&mut self, pixels: &[u8], pane: Pane, placement: Placement) -> io::Result<u32> {
+        let previous = self.shown.as_ref().map(|shown| (shown.image_id, shown.pane));
+        let image_id = if previous.map(|(id, _)| id) == Some(IMAGE_IDS.0) { IMAGE_IDS.1 } else { IMAGE_IDS.0 };
+        let clear: &[u8] = if previous.map(|(_, old)| old) == Some(pane) { b"" } else { b"\x1b[2J" };
+        let anchor = Anchor { image_id, col: placement.left / pane.cell_width, x_offset: placement.left % pane.cell_width };
+        let retire = previous.map(|(id, _)| kitty::delete(id)).unwrap_or_default();
+        let bytes = [
+            clear.to_vec(),
+            kitty::transmit(&anchor, (placement.width, placement.height), &zlib(pixels)),
+            retire,
+            status_line(&self.status, pane),
+        ]
+        .concat();
+        self.out.write_all(&bytes)?;
+        self.out.flush()?;
+        Ok(image_id)
+    }
 }
 
-pub fn spawn(slot: Arc<Slot>, shared: Arc<Shared>, cell: (u32, u32), status: String, partial: bool) -> std::io::Result<JoinHandle<()>> {
+struct Stdout;
+
+impl Write for Stdout {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        terminal::write(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn spawn(slot: Arc<Slot>, shared: Arc<Shared>, on_screen: OnScreen, cell: (u32, u32), status: String, partial: bool) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name("render".into()).spawn(move || {
-        if let Err(error) = render(&slot, cell, &status, partial) {
-            shared.fail(format!("could not draw to the terminal: {error}"));
+        let mut renderer = Renderer::new(Stdout, status, partial);
+        let mut seen = 0;
+        while let Some((version, frame)) = slot.wait(seen) {
+            seen = version;
+            match renderer.draw(&frame, terminal::pane(cell)) {
+                Ok(placement) => *on_screen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(placement),
+                Err(error) => {
+                    shared.fail(format!("could not draw to the terminal: {error}"));
+                    return;
+                }
+            }
         }
     })
 }
@@ -101,9 +134,10 @@ pub fn spawn(slot: Arc<Slot>, shared: Arc<Shared>, cell: (u32, u32), status: Str
 mod tests {
     use super::*;
 
-    const PANE: Pane = Pane { cols: 40, rows: 30, cell_width: 8, cell_height: 16 };
+    const PANE: Pane = Pane { cols: 10, rows: 11, cell_width: 4, cell_height: 4 };
 
-    fn frame(width: u32, height: u32, painted: &[(u32, u32)]) -> Arc<Frame> {
+    fn frame(painted: &[(u32, u32)]) -> Arc<Frame> {
+        let (width, height) = (20, 40);
         let mut rgb = vec![0u8; (width * height * 3) as usize];
         for &(x, y) in painted {
             rgb[((y * width + x) * 3) as usize] = 255;
@@ -111,53 +145,71 @@ mod tests {
         Arc::new(Frame { width, height, rgb })
     }
 
-    fn shown(frame: Arc<Frame>) -> Shown {
-        Shown { frame, pane: PANE, image_id: 1 }
+    fn draw(renderer: &mut Renderer<Vec<u8>>, frame: &Arc<Frame>, pane: Pane) -> String {
+        renderer.out.clear();
+        renderer.draw(frame, pane).unwrap();
+        String::from_utf8_lossy(&renderer.out).into_owned()
+    }
+
+    fn new_renderer(partial: bool) -> Renderer<Vec<u8>> {
+        Renderer::new(Vec::new(), "status".into(), partial)
     }
 
     #[test]
-    fn first_frame_is_sent_whole() {
-        assert_eq!(plan(None, &frame(4, 4, &[]), PANE, true), Plan::Full);
+    fn first_frame_clears_and_places_the_whole_image_at_native_size() {
+        let mut renderer = new_renderer(true);
+        let output = draw(&mut renderer, &frame(&[]), PANE);
+        assert!(output.starts_with("\x1b[2J"));
+        assert!(output.contains("\x1b[1;3H"));
+        assert!(output.contains("a=T,f=24,o=z,t=d,s=20,v=40,i=1,p=1,X=2"));
+        assert!(output.contains("status"));
     }
 
     #[test]
-    fn unchanged_frame_is_skipped() {
-        let current = shown(frame(4, 4, &[]));
-        assert_eq!(plan(Some(&current), &frame(4, 4, &[]), PANE, true), Plan::Skip);
-        assert_eq!(plan(Some(&current), &current.frame.clone(), PANE, true), Plan::Skip);
+    fn same_frame_again_writes_nothing() {
+        let mut renderer = new_renderer(true);
+        let first = frame(&[]);
+        draw(&mut renderer, &first, PANE);
+        assert_eq!(draw(&mut renderer, &first, PANE), "");
+        assert_eq!(draw(&mut renderer, &frame(&[]), PANE), "");
     }
 
     #[test]
-    fn small_change_is_patched() {
-        let current = shown(frame(10, 10, &[]));
-        assert_eq!(
-            plan(Some(&current), &frame(10, 10, &[(3, 4)]), PANE, true),
-            Plan::Patch(Rect { x: 3, y: 4, width: 1, height: 1 })
-        );
+    fn small_change_is_patched_into_the_shown_image() {
+        let mut renderer = new_renderer(true);
+        draw(&mut renderer, &frame(&[]), PANE);
+        let output = draw(&mut renderer, &frame(&[(3, 4)]), PANE);
+        assert!(output.contains("a=f,f=24,o=z,t=d,i=1,r=1,x=3,y=4,s=1,v=1"));
+        assert!(!output.contains("a=T"));
     }
 
     #[test]
-    fn large_change_or_disabled_partial_is_sent_whole() {
-        let current = shown(frame(10, 10, &[]));
-        assert_eq!(plan(Some(&current), &frame(10, 10, &[(0, 0), (9, 9)]), PANE, true), Plan::Full);
-        assert_eq!(plan(Some(&current), &frame(10, 10, &[(3, 4)]), PANE, false), Plan::Full);
+    fn large_change_or_partial_off_replaces_and_retires_the_old_image() {
+        let mut renderer = new_renderer(true);
+        draw(&mut renderer, &frame(&[]), PANE);
+        let output = draw(&mut renderer, &frame(&[(0, 0), (19, 39)]), PANE);
+        assert!(output.contains("i=2"));
+        assert!(output.contains("a=d,d=I,i=1"));
+        assert!(!output.starts_with("\x1b[2J"));
+        let mut whole = new_renderer(false);
+        draw(&mut whole, &frame(&[]), PANE);
+        assert!(draw(&mut whole, &frame(&[(3, 4)]), PANE).contains("a=T"));
     }
 
     #[test]
-    fn resized_pane_or_video_is_sent_whole() {
-        let current = shown(frame(10, 10, &[]));
-        assert_eq!(plan(Some(&current), &frame(10, 12, &[]), PANE, true), Plan::Full);
-        let wider = Pane { cols: 50, ..PANE };
-        assert_eq!(plan(Some(&current), &frame(10, 10, &[]), wider, true), Plan::Full);
+    fn resized_pane_clears_and_rescales() {
+        let mut renderer = new_renderer(true);
+        draw(&mut renderer, &frame(&[]), PANE);
+        let bigger = Pane { rows: 21, ..PANE };
+        let output = draw(&mut renderer, &frame(&[]), bigger);
+        assert!(output.starts_with("\x1b[2J"));
+        assert!(output.contains("s=40,v=80"));
     }
 
     #[test]
-    fn full_frames_alternate_image_ids_and_retire_the_old_one() {
-        let current = shown(frame(4, 4, &[]));
-        let (bytes, image_id) = full(&frame(4, 4, &[(1, 1)]), PANE, Some(&current), "status");
-        assert_eq!(image_id, 2);
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("a=d,d=I,i=1"));
-        assert!(!text.starts_with("\x1b[2J"));
+    fn placement_is_reported_for_pointer_mapping() {
+        let mut renderer = new_renderer(true);
+        let placement = renderer.draw(&frame(&[]), PANE).unwrap();
+        assert_eq!(placement, Placement { left: 10, width: 20, height: 40 });
     }
 }
